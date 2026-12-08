@@ -1,5 +1,6 @@
 import type { Grade, PackPacket, SortPacket } from '../wire/packets.js';
 import { WarehouseDatabase, WarehouseError } from './database.js';
+import { debitConfirmedMerge, findConfirmedMerge, linkSortPacket } from './merge.js';
 
 const SCALE_TOLERANCE_GRAMS = 75;
 const MIN_FRUIT_GRAMS = 45;
@@ -48,6 +49,8 @@ export function recordSort(db: WarehouseDatabase, packet: SortPacket): void {
     insert.run(shipmentId, bin.id, packetId, bin.orchard, bin.grade, bin.count,
       bin.grams, bin.defects, bin.count, bin.grams);
   }
+  // 补传的旧标签可能正好到齐一张待确认的筐归并单；核对一致后归并才生效。
+  linkSortPacket(db, shipmentId, packet);
 }
 
 export function recordCartons(db: WarehouseDatabase, packet: PackPacket): void {
@@ -108,6 +111,12 @@ export function recordCartons(db: WarehouseDatabase, packet: PackPacket): void {
       }
       fruitMass(portion.count, portion.grams, context);
       fruitMass(count, grams, context);
+      // 原标签若已核对归并到同一份实物筐额度，装箱还要占用归并组的唯一余额；
+      // 份额行仍记录原标签编号，保证按原标签可追查来源。
+      let mergeBalance = findConfirmedMerge(db, shipmentId, portion.binId);
+      if (mergeBalance) {
+        mergeBalance = debitConfirmedMerge(db, shipmentId, mergeBalance, portion.count, portion.grams);
+      }
       debit.run(count, grams, shipmentId, portion.binId);
       insertPortion.run(shipmentId, carton.id, portion.binId, portion.count, portion.grams);
     }

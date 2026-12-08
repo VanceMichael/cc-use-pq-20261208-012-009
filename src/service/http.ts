@@ -4,7 +4,8 @@ import { MAX_PACKET_BYTES } from '../wire/envelope.js';
 import { decodePacket } from '../wire/packets.js';
 import { WarehouseDatabase, WarehouseError } from '../warehouse/database.js';
 import { ingest, registerShipment } from '../warehouse/intake.js';
-import { cartonDetail, listShipment, loadDetail, shipmentSummary, type Collection } from '../warehouse/query.js';
+import { binDetail, cartonDetail, listShipment, loadDetail, shipmentSummary, type Collection } from '../warehouse/query.js';
+import { cancelMerge, createMerge, listMerges, mergeDetail } from '../warehouse/merge.js';
 import { cancelLoad, confirmRelease, issuedReceipt } from '../dispatch/release.js';
 import { decodeReceipt } from '../dispatch/receipt.js';
 
@@ -22,7 +23,10 @@ type Routes =
   | { type: 'packet'; inspect: boolean }
   | { type: 'summary'; shipment: string }
   | { type: 'list'; shipment: string; collection: Collection }
+  | { type: 'bins'; shipment: string; bin: string }
   | { type: 'carton'; shipment: string; carton: string }
+  | { type: 'merges'; shipment: string }
+  | { type: 'merge'; shipment: string; merge: string; action: 'view' | 'cancel' }
   | { type: 'load'; shipment: string; load: string; action: 'view' | 'cancel' | 'release' | 'receipt' }
   | { type: 'verify' };
 
@@ -50,6 +54,18 @@ function route(url: URL): Routes {
   if (group === 'cartons' && child && final === undefined) {
     return { type: 'carton', shipment, carton: identifier(child, 'carton') };
   }
+  if (group === 'bins' && child && final === undefined) {
+    return { type: 'bins', shipment, bin: identifier(child, 'binId') };
+  }
+  if (group === 'merges' && child === undefined && final === undefined) {
+    return { type: 'merges', shipment };
+  }
+  if (group === 'merges' && child && final === undefined) {
+    return { type: 'merge', shipment, merge: identifier(child, 'mergeId'), action: 'view' };
+  }
+  if (group === 'merges' && child && final === 'cancel') {
+    return { type: 'merge', shipment, merge: identifier(child, 'mergeId'), action: 'cancel' };
+  }
   if (group === 'loads' && child && (final === undefined || ['cancel', 'release', 'receipt'].includes(final))) {
     return {
       type: 'load',
@@ -71,9 +87,11 @@ function ensureQuery(url: URL, keys: readonly string[]): void {
   }
 }
 
-function method(endpoint: Routes): 'GET' | 'POST' {
+function method(endpoint: Routes): 'GET' | 'POST' | 'GET_OR_POST' {
   if (endpoint.type === 'packet' || endpoint.type === 'verify' || endpoint.type === 'register') return 'POST';
   if (endpoint.type === 'load' && (endpoint.action === 'cancel' || endpoint.action === 'release')) return 'POST';
+  if (endpoint.type === 'merge' && endpoint.action === 'cancel') return 'POST';
+  if (endpoint.type === 'merges') return 'GET_OR_POST';
   return 'GET';
 }
 
@@ -149,8 +167,14 @@ function readOperation(endpoint: Routes, url: URL, db: WarehouseDatabase): Paylo
       return { status: 200, result: shipmentSummary(db, endpoint.shipment) };
     case 'list':
       return { status: 200, result: listShipment(db, endpoint.shipment, endpoint.collection, url.searchParams) };
+    case 'bins':
+      return { status: 200, result: binDetail(db, endpoint.shipment, endpoint.bin) };
     case 'carton':
       return { status: 200, result: cartonDetail(db, endpoint.shipment, endpoint.carton) };
+    case 'merges':
+      return { status: 200, result: listMerges(db, endpoint.shipment, url.searchParams) };
+    case 'merge':
+      return { status: 200, result: mergeDetail(db, endpoint.shipment, endpoint.merge) };
     case 'load':
       return endpoint.action === 'receipt'
         ? { status: 200, binary: issuedReceipt(db, endpoint.shipment, endpoint.load) }
@@ -171,6 +195,15 @@ function writeOperation(endpoint: Routes, bytes: Buffer, db: WarehouseDatabase):
       return { status: 200, result: decodeReceipt(bytes) };
     case 'register':
       return { status: 201, result: registerShipment(db, decodeJSON(bytes)) };
+    case 'merges': {
+      const result = createMerge(db, endpoint.shipment, decodeJSON(bytes));
+      return { status: result.outcome === 'duplicate' ? 200 : 201, result };
+    }
+    case 'merge':
+      if (endpoint.action === 'cancel') {
+        return { status: 200, result: cancelMerge(db, endpoint.shipment, endpoint.merge, decodeJSON(bytes)) };
+      }
+      throw new RequestError(405, 'METHOD', '归并单查看请使用 GET 入口');
     case 'load': {
       const input = decodeJSON(bytes);
       if (endpoint.action === 'cancel') {
@@ -193,13 +226,15 @@ export function createQuayServer(db: WarehouseDatabase, maxUploads = DEFAULT_UPL
     const url = new URL(req.url ?? '/', 'http://localhost');
     const endpoint = route(url);
     const supported = method(endpoint);
-    if (req.method !== supported) {
+    const allowedMethods = supported === 'GET_OR_POST' ? ['GET', 'POST'] : [supported];
+    if (!allowedMethods.includes(req.method ?? '')) {
       req.resume();
-      respond(res, { status: 405, result: { code: 'METHOD', message: '使用该入口支持的方法' } }, supported);
+      respond(res, { status: 405, result: { code: 'METHOD', message: '使用该入口支持的方法' } },
+        supported === 'GET_OR_POST' ? 'GET, POST' : supported);
       return;
     }
-    ensureQuery(url, endpoint.type === 'list' ? ['after', 'limit'] : []);
-    if (supported === 'GET') {
+    ensureQuery(url, endpoint.type === 'list' || endpoint.type === 'merges' ? ['after', 'limit'] : []);
+    if (req.method === 'GET') {
       respond(res, readOperation(endpoint, url, db));
       return;
     }

@@ -68,7 +68,69 @@ const SCHEMA = `
     PRIMARY KEY (shipment, load),
     FOREIGN KEY (shipment, load) REFERENCES loads(shipment, packet)
   ) STRICT;
-  PRAGMA user_version = 1;
+  CREATE TABLE basket_merges (
+    shipment TEXT NOT NULL REFERENCES shipments(id),
+    id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','confirmed','canceled')),
+    basket_tag TEXT NOT NULL,
+    grade TEXT CHECK (grade IS NULL OR grade IN ('A','B','C')),
+    quota_count INTEGER CHECK (quota_count IS NULL OR (quota_count >= 1 AND quota_count <= 2000)),
+    quota_grams INTEGER CHECK (quota_grams IS NULL OR (quota_grams >= 1 AND quota_grams <= 800000)),
+    remaining_count INTEGER CHECK (remaining_count IS NULL OR (remaining_count >= 0
+      AND (quota_count IS NULL OR remaining_count <= quota_count))),
+    remaining_grams INTEGER CHECK (remaining_grams IS NULL OR (remaining_grams >= 0
+      AND (quota_grams IS NULL OR remaining_grams <= quota_grams))),
+    operator TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    confirmed_at INTEGER,
+    canceled_at INTEGER,
+    PRIMARY KEY (shipment, id)
+  ) STRICT;
+  CREATE TABLE basket_merge_members (
+    shipment TEXT NOT NULL,
+    merge TEXT NOT NULL,
+    bin TEXT NOT NULL,
+    device TEXT NOT NULL,
+    packet TEXT,
+    state TEXT NOT NULL CHECK (state IN ('expected','linked')),
+    PRIMARY KEY (shipment, merge, bin),
+    FOREIGN KEY (shipment, merge) REFERENCES basket_merges(shipment, id),
+    FOREIGN KEY (shipment, device) REFERENCES devices(shipment, id)
+  ) STRICT;
+  PRAGMA user_version = 2;
+`;
+
+const MIGRATION_V1_TO_V2 = `
+  CREATE TABLE basket_merges (
+    shipment TEXT NOT NULL REFERENCES shipments(id),
+    id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','confirmed','canceled')),
+    basket_tag TEXT NOT NULL,
+    grade TEXT CHECK (grade IS NULL OR grade IN ('A','B','C')),
+    quota_count INTEGER CHECK (quota_count IS NULL OR (quota_count >= 1 AND quota_count <= 2000)),
+    quota_grams INTEGER CHECK (quota_grams IS NULL OR (quota_grams >= 1 AND quota_grams <= 800000)),
+    remaining_count INTEGER CHECK (remaining_count IS NULL OR (remaining_count >= 0
+      AND (quota_count IS NULL OR remaining_count <= quota_count))),
+    remaining_grams INTEGER CHECK (remaining_grams IS NULL OR (remaining_grams >= 0
+      AND (quota_grams IS NULL OR remaining_grams <= quota_grams))),
+    operator TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    confirmed_at INTEGER,
+    canceled_at INTEGER,
+    PRIMARY KEY (shipment, id)
+  ) STRICT;
+  CREATE TABLE basket_merge_members (
+    shipment TEXT NOT NULL,
+    merge TEXT NOT NULL,
+    bin TEXT NOT NULL,
+    device TEXT NOT NULL,
+    packet TEXT,
+    state TEXT NOT NULL CHECK (state IN ('expected','linked')),
+    PRIMARY KEY (shipment, merge, bin),
+    FOREIGN KEY (shipment, merge) REFERENCES basket_merges(shipment, id),
+    FOREIGN KEY (shipment, device) REFERENCES devices(shipment, id)
+  ) STRICT;
+  PRAGMA user_version = 2;
 `;
 
 export class WarehouseError extends Error {
@@ -99,7 +161,9 @@ export class WarehouseDatabase {
         const version = this.one<{ user_version: number }>('PRAGMA user_version')?.user_version;
         if (version === 0) {
           this.sql.exec(SCHEMA);
-        } else if (version !== 1) {
+        } else if (version === 1) {
+          this.sql.exec(MIGRATION_V1_TO_V2);
+        } else if (version !== 2) {
           throw new WarehouseError('SCHEMA_VERSION', '仓储数据文件版本不受支持', {}, 500);
         }
       });

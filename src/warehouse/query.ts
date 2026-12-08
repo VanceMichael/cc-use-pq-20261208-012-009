@@ -5,8 +5,19 @@ import { requireManifest } from './loading.js';
 
 const LISTS = {
   bins: `
-    SELECT id, packet, orchard, grade, count, grams, defects, remaining_count, remaining_grams
-    FROM bins WHERE shipment = ? AND id > ? ORDER BY id LIMIT ?
+    SELECT b.id, b.packet, b.orchard, b.grade, b.count, b.grams, b.defects,
+           b.remaining_count, b.remaining_grams,
+           g.id AS merge_id, g.status AS merge_status, g.basket_tag AS merge_tag,
+           g.remaining_count AS merge_remaining_count, g.remaining_grams AS merge_remaining_grams
+    FROM bins b
+    LEFT JOIN (
+      SELECT m.shipment, m.bin, m.merge
+      FROM basket_merge_members m
+      JOIN basket_merges gm ON gm.shipment = m.shipment AND gm.id = m.merge
+      WHERE gm.status <> 'canceled'
+    ) m ON m.shipment = b.shipment AND m.bin = b.id
+    LEFT JOIN basket_merges g ON g.shipment = m.shipment AND g.id = m.merge
+    WHERE b.shipment = ? AND b.id > ? ORDER BY b.id LIMIT ?
   `,
   cartons: `
     SELECT c.id, c.packet, c.grade, c.grams, a.load AS active_load
@@ -32,19 +43,34 @@ export function shipmentSummary(db: WarehouseDatabase, id: string) {
   return db.transaction(() => ({
     shipment: requireShipment(db, id),
     devices: db.all('SELECT id, role FROM devices WHERE shipment = ? ORDER BY id', id),
-    bins: db.one(`
+    bins: db.one<{ recorded: number; available_fruit: number; available_grams: number }>(`
       SELECT count(*) AS recorded, coalesce(sum(remaining_count), 0) AS available_fruit,
              coalesce(sum(remaining_grams), 0) AS available_grams
       FROM bins WHERE shipment = ?
     `, id),
-    cartons: db.one(`
+    cartons: db.one<{ packed: number; claimed: number }>(`
       SELECT (SELECT count(*) FROM cartons WHERE shipment = ?) AS packed,
              (SELECT count(*) FROM carton_claims WHERE shipment = ?) AS claimed
     `, id, id),
-    loads: db.one(`
+    loads: db.one<{ active: number; released: number }>(`
       SELECT (SELECT count(*) FROM loads WHERE shipment = ? AND canceled_at IS NULL) AS active,
              (SELECT count(*) FROM releases WHERE shipment = ?) AS released
     `, id, id),
+    merges: db.one<{
+      total: number; confirmed: number; pending: number; canceled: number;
+      quota_fruit: number; quota_grams: number;
+      available_fruit: number; available_grams: number;
+    }>(`
+      SELECT count(*) AS total,
+             coalesce(sum(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END), 0) AS confirmed,
+             coalesce(sum(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+             coalesce(sum(CASE WHEN status = 'canceled' THEN 1 ELSE 0 END), 0) AS canceled,
+             coalesce(sum(CASE WHEN status = 'confirmed' THEN quota_count ELSE 0 END), 0) AS quota_fruit,
+             coalesce(sum(CASE WHEN status = 'confirmed' THEN quota_grams ELSE 0 END), 0) AS quota_grams,
+             coalesce(sum(CASE WHEN status = 'confirmed' THEN remaining_count ELSE 0 END), 0) AS available_fruit,
+             coalesce(sum(CASE WHEN status = 'confirmed' THEN remaining_grams ELSE 0 END), 0) AS available_grams
+      FROM basket_merges WHERE shipment = ?
+    `, id),
   }), true);
 }
 
@@ -75,13 +101,78 @@ export function cartonDetail(db: WarehouseDatabase, shipmentId: string, cartonId
     if (!carton) {
       throw new WarehouseError('CARTON_UNKNOWN', '箱号尚未入账', { shipmentId, cartonId }, 404);
     }
-    const portions = db.all(`
-      SELECT s.bin, s.count, s.grams, b.orchard, b.packet, p.digest
-      FROM portions s JOIN bins b ON b.shipment = s.shipment AND b.id = s.bin
+    const portions = db.all<{
+      bin: string; count: number; grams: number; orchard: string; packet: string; digest: string;
+      merge_id: string | null; merge_status: string | null;
+    }>(`
+      SELECT s.bin, s.count, s.grams, b.orchard, b.packet, p.digest,
+             g.id AS merge_id, g.status AS merge_status
+      FROM portions s
+      JOIN bins b ON b.shipment = s.shipment AND b.id = s.bin
       JOIN packets p ON p.shipment = b.shipment AND p.id = b.packet
+      LEFT JOIN (
+        SELECT m.shipment, m.bin, m.merge
+        FROM basket_merge_members m
+        JOIN basket_merges gm ON gm.shipment = m.shipment AND gm.id = m.merge
+        WHERE gm.status <> 'canceled'
+      ) m ON m.shipment = s.shipment AND m.bin = s.bin
+      LEFT JOIN basket_merges g ON g.shipment = m.shipment AND g.id = m.merge
       WHERE s.shipment = ? AND s.carton = ? ORDER BY s.bin
     `, shipmentId, cartonId);
     return { carton, portions };
+  }, true);
+}
+
+export type BinTraceRow = {
+  id: string; packet: string; orchard: string; grade: 'A' | 'B' | 'C';
+  count: number; grams: number; defects: number;
+  remaining_count: number; remaining_grams: number;
+  device: string; packet_digest: string; packet_issued_at: number;
+  merge_id: string | null; merge_status: string | null; merge_tag: string | null;
+  merge_quota_count: number | null; merge_quota_grams: number | null;
+  merge_remaining_count: number | null; merge_remaining_grams: number | null;
+};
+
+export type BinPortionRow = {
+  carton: string; count: number; grams: number;
+  carton_grade: 'A' | 'B' | 'C'; carton_grams: number;
+  packing_packet: string; packing_digest: string;
+};
+
+export function binDetail(db: WarehouseDatabase, shipmentId: string, binId: string) {
+  return db.transaction(() => {
+    const bin = db.one<BinTraceRow>(`
+      SELECT b.id, b.packet, b.orchard, b.grade, b.count, b.grams, b.defects,
+             b.remaining_count, b.remaining_grams,
+             p.device, p.digest AS packet_digest, p.issued_at,
+             g.id AS merge_id, g.status AS merge_status, g.basket_tag AS merge_tag,
+             g.quota_count AS merge_quota_count, g.quota_grams AS merge_quota_grams,
+             g.remaining_count AS merge_remaining_count,
+             g.remaining_grams AS merge_remaining_grams
+      FROM bins b
+      JOIN packets p ON p.shipment = b.shipment AND p.id = b.packet
+      LEFT JOIN (
+        SELECT m.shipment, m.bin, m.merge
+        FROM basket_merge_members m
+        JOIN basket_merges gm ON gm.shipment = m.shipment AND gm.id = m.merge
+        WHERE gm.status <> 'canceled'
+      ) m ON m.shipment = b.shipment AND m.bin = b.id
+      LEFT JOIN basket_merges g ON g.shipment = m.shipment AND g.id = m.merge
+      WHERE b.shipment = ? AND b.id = ?
+    `, shipmentId, binId);
+    if (!bin) {
+      throw new WarehouseError('BIN_UNKNOWN', '原标签筐号尚未入账', { shipmentId, binId }, 404);
+    }
+    const portions = db.all<BinPortionRow>(`
+      SELECT s.carton, s.count, s.grams,
+             c.grade AS carton_grade, c.grams AS carton_grams,
+             c.packet AS packing_packet, pp.digest AS packing_digest
+      FROM portions s
+      JOIN cartons c ON c.shipment = s.shipment AND c.id = s.carton
+      JOIN packets pp ON pp.shipment = c.shipment AND pp.id = c.packet
+      WHERE s.shipment = ? AND s.bin = ? ORDER BY s.carton
+    `, shipmentId, binId);
+    return { bin, portions };
   }, true);
 }
 
